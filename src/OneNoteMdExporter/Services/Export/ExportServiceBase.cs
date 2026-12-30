@@ -43,6 +43,11 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// <returns></returns>
         protected abstract string GetAttachmentMdReference(Attachement attachment);
 
+        /// <summary>
+        /// Target of a markdown link to a file attachment
+        /// </summary>
+        protected virtual string GetAttachmentLinkTarget(Attachement attachment) => GetAttachmentMdReference(attachment);
+
         protected abstract string GetResourceFolderPath(Page node);
 
         protected abstract string GetPageMdFilePath(Page page);
@@ -97,19 +102,12 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         {
             try
             {
-                string xmlPageContentStr;
-                try
-                {
-                    OneNoteApp.Instance.GetPageContent(page.OneNoteId, out xmlPageContentStr, PageInfo.piBinaryDataFileType);
-                }
-                catch (COMException exGpc)
-                {
-                    // Some pages contain embedded objects (e.g. file printouts / scanned documents) whose binary
-                    // content OneNote refuses to return (0x80042014 hrObjectDoesNotExist / 0x8004202B). In that case,
-                    // retry without binaries so the page text and structure are still exported (embedded files lost).
-                    Log.Warning($"{page.OneNoteId}: GetPageContent(piBinaryDataFileType) failed ({exGpc.Message}). Retrying without binaries (piBasic).");
-                    OneNoteApp.Instance.GetPageContent(page.OneNoteId, out xmlPageContentStr, PageInfo.piBasic);
-                }
+                page.ExportedWithoutPreProcessing = false;
+
+                OneNoteApp.Instance.GetPageContent(page.OneNoteId, out var xmlPageContentStr, PageInfo.piBinaryDataFileType);
+
+                // Alternative : return page content without binaries
+                //oneNoteApp.GetHierarchy(page.OneNoteId, HierarchyScope.hsChildren, out var xmlAttach);
 
                 var xmlPageContent = XDocument.Parse(xmlPageContentStr).Root;
                 var ns = xmlPageContent.Name.Namespace;
@@ -124,7 +122,8 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 // fall back to the well-tested pfWord path for just this page rather than disabling the setting
                 // notebook-wide.
                 var pageHasTable = xmlPageContent.Descendants(ns + "Table").Any();
-                var pageHasEmbeddedObjectCloneFailure = false;
+                // Has to be read before the page is cloned, as the clone removes the XPS source of the printouts
+                var pageHasFilePrintout = HasFilePrintout(xmlPageContent);
 
                 // Suffix page title
                 EnsurePageUniquenessPerSection(page);
@@ -136,22 +135,19 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                         // Make various OneNote XML fixes before page export
                         page.OverrideOneNoteId = PageXmlPreProcessing(xmlPageContent);
                     }
-                    catch (COMException exPre)
+                    catch (PageCloneException ex)
                     {
-                        // Cloning the pre-processed page into the temporary notebook fails for pages containing
-                        // embedded objects such as file printouts / scanned documents (0x80042014 hrObjectDoesNotExist).
-                        // Fall back to exporting the original page without pre-processing so its content is not lost.
-                        // Same signal used above to steer away from pfHTML for this page (see comment above).
-                        Log.Warning($"{page.OneNoteId}: page pre-processing/clone failed ({exPre.Message}). Exporting original page without pre-processing.");
+                        // Export the original page instead of losing it, and report it in the final summary
                         page.OverrideOneNoteId = null;
-                        pageHasEmbeddedObjectCloneFailure = true;
+                        page.ExportedWithoutPreProcessing = true;
+                        LogError(page, ex, string.Format(Localizer.GetString("WarnPageExportedWithoutPreProcessing"), ex.Message));
                     }
                 }
 
-                var useHtmlForPage = AppSettings.UseHtmlPublish && !pageHasTable && !pageHasEmbeddedObjectCloneFailure;
+                var useHtmlForPage = AppSettings.UseHtmlPublish && !pageHasTable && !pageHasFilePrintout && !page.ExportedWithoutPreProcessing;
                 if (AppSettings.UseHtmlPublish && !useHtmlForPage)
                 {
-                    Log.Information($"{page.OneNoteId}: falling back to Word/DocX publish for this page ({(pageHasTable ? "contains a table" : "embedded-object page")}), UseHtmlPublish would risk losing attachment links here.");
+                    Log.Information($"{page.OneNoteId}: falling back to Word/DocX publish for this page ({(pageHasTable ? "contains a table" : "contains a file printout or could not be pre-processed")}), UseHtmlPublish would risk losing attachment links here.");
                 }
 
                 // Register page and section mappings for link conversion
@@ -278,6 +274,24 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
 
                 return false;
             }
+        }
+
+        /// <summary>
+        /// File printouts are rasterised by the HTML export of OneNote and would lose the link to their file
+        /// </summary>
+        public static bool HasFilePrintout(XElement xmlPageContent)
+            => xmlPageContent.Elements(xmlPageContent.Name.Namespace + "XPSFile").Any()
+                || xmlPageContent.Descendants().Any(e => e.Attribute("isPrintOut")?.Value == "true" || e.Attribute("xpsFileIndex") != null);
+
+        /// <summary>
+        /// Update the notebook result, used for the final summary, after the export of a page
+        /// </summary>
+        protected static void RegisterPageResult(NotebookExportResult result, Page page, bool success)
+        {
+            if (!success)
+                result.PagesOnError++;
+            else if (page.ExportedWithoutPreProcessing)
+                result.DegradedPages.Add(page);
         }
 
         protected abstract string GetPageWikilink(string linkText, string mdFilePath, string pageId);
@@ -502,6 +516,12 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
             // Find occurances and replace
             foreach (var tagElement in xmlPageContent.Descendants(ns + "Tag"))
             {
+                if (tagElement.Parent == null || tagElement.Parent.Descendants(ns + "T").Count() == 0)
+                {
+                    // No known text element associated to the tag, we skip it
+                    continue;
+                }
+
                 // Get the corresponding text element
                 XElement textElement = tagElement.Parent.Descendants(ns + "T").First() as XElement;
                 if (textElement.FirstNode is not XCData)
@@ -544,8 +564,13 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
 
         private static void LogError(Page p, Exception ex, string message)
         {
-            Log.Warning($"Page '{p.GetPageFileRelativePath(AppSettings.MdMaxFileLength)}': {message}");
+            LogWarning(p, message);
             Log.Debug(ex, ex.Message);
+        }
+
+        private static void LogWarning(Page p, string message)
+        {
+            Log.Warning($"Page '{p.GetPageFileRelativePath(AppSettings.MdMaxFileLength)}': {message}");
         }
 
         /// <summary>
@@ -561,12 +586,8 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// </summary>
         /// <param name="page"></param>
         /// <param name="pageMdFileContent">Markdown content of the page</param>
-        private void ExportPageAttachments(Page page, ref string pageMdFileContent)
+        protected void ExportPageAttachments(Page page, ref string pageMdFileContent)
         {
-            // OneNote concatenates consecutive attachment tags without any separator (\<\<A\>\>\<\<B\>\>),
-            // which is hard to read once converted to links. Put each one on its own line.
-            pageMdFileContent = pageMdFileContent.Replace("\\>\\>\\<\\<", "\\>\\>\n\\<\\<");
-
             foreach (Attachement attach in page.Attachements)
             {
                 if (attach.Type == AttachementType.File)
@@ -580,21 +601,26 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                     // Copy attachment file into export folder
                     File.Copy(attach.ActualSourceFilePath, exportFilePath);
                     //File.SetAttributes(exportFilePath, FileAttributes.Normal); // Prevent exception during removing of export directory
-
-                    // Update page markdown to insert md references to attachments
-                    AttachmentReferenceHelper.InsertPageMdAttachmentReference(ref pageMdFileContent, attach, GetAttachmentMdReference);
                 }
 
                 FinalizeExportPageAttachments(page, attach);
             }
 
-            // Any \<\<name\>\> placeholder still present could not be extracted (file not available in the OneNote
-            // cache, e.g. file printouts). Convert the raw OneNote tag into readable bold text instead of leaving it.
-            pageMdFileContent = Regex.Replace(pageMdFileContent, "(\\\\<){2}(?<fileName>.*?)(\\\\>){2}", m =>
+            // Update page markdown to insert md references to attachments
+            pageMdFileContent = AttachmentLinker.InsertLinks(pageMdFileContent, page.FileAttachements, page.MissingAttachementNames, GetAttachmentLinkTarget, out var issues);
+
+            foreach (var issue in issues)
             {
-                var name = Regex.Replace(m.Groups["fileName"].Value, @"\\(.)", "$1");
-                return $"**{name}**";
-            });
+                var message = issue.Type == AttachmentLinkIssueType.OrderAssumed ? "WarnAttachmentLinkOrderAssumed" : "WarnAttachmentLinkUnresolved";
+                var exportedFiles = string.Join(", ", issue.Attachements.Select(a => Path.GetFileName(GetAttachmentFilePath(a))));
+
+                LogWarning(page, string.Format(Localizer.GetString(message), issue.FileName, exportedFiles));
+            }
+
+            foreach (var fileName in page.MissingAttachementNames)
+            {
+                LogWarning(page, string.Format(Localizer.GetString("WarnAttachmentNotInCache"), fileName));
+            }
         }
 
 
@@ -795,9 +821,14 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
             }
         }
 
-        private static void ProcessPageAttachments(XNamespace ns, Page page, XElement xmlPageContent)
+        protected static void ProcessPageAttachments(XNamespace ns, Page page, XElement xmlPageContent)
         {
-            foreach (var xmlAttachment in xmlPageContent.Descendants(ns + "InsertedFile").Concat(xmlPageContent.Descendants(ns + "MediaFile")))
+            // Avoid counting the attachments twice when the export of the page is retried
+            page.Attachements.Clear();
+            page.MissingAttachementNames.Clear();
+
+            // Keep document order, used to link attachments that share the same name
+            foreach (var xmlAttachment in xmlPageContent.Descendants().Where(e => e.Name == ns + "InsertedFile" || e.Name == ns + "MediaFile"))
             {
                 var fileAttachment = new Attachement(page)
                 {
@@ -810,6 +841,10 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 if (fileAttachment.ActualSourceFilePath != null)
                 {
                     page.Attachements.Add(fileAttachment);
+                }
+                else
+                {
+                    page.MissingAttachementNames.Add(fileAttachment.FriendlyFileName ?? string.Empty);
                 }
             }
         }

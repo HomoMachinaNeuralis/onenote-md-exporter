@@ -136,7 +136,7 @@ namespace alxnbl.OneNoteMdExporter.Infrastructure
         /// instead of &lt;img&gt; tags; ExtractImagesToResourceFolder now recognises this and recovers the images
         /// from the temporary "-Dateien" folder OneNote writes next to the published .htm file.
         /// Two content-loss issues were found on a real notebook - file attachment links (PDFs etc., via the
-        /// &lt;&lt;filename&gt;&gt; placeholder mechanism in AttachmentReferenceHelper) dropped by ~75% (306 in the
+        /// &lt;&lt;filename&gt;&gt; placeholder mechanism in AttachmentLinker) dropped by ~75% (306 in the
         /// DocX baseline vs 78 in HTML), root-caused (via AppSettings.KeepOneNoteTempFiles + inspecting the raw
         /// .htm before PanDoc conversion) to two distinct causes:
         ///  (1) "File printout" / embedded-object attachments are rasterised by OneNote's HTML export into a plain

@@ -75,11 +75,13 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// <summary>
         /// Relative path from the page's folder to the attachment file, with forward slashes.
         /// Returned raw (not encoded): markdown links wrap it in angle brackets &lt;...&gt; (see
-        /// InsertPageMdAttachmentReference / image handling), which lets any valid Windows file name appear
+        /// GetAttachmentLinkTarget / image handling), which lets any valid Windows file name appear
         /// literally without percent-encoding. HTML &lt;img src&gt; uses it raw too (images always have GUID names).
         /// </summary>
         protected override string GetAttachmentMdReference(Attachement attachment)
             => Path.GetRelativePath(Path.GetDirectoryName(GetPageMdFilePath(attachment.ParentPage)), GetAttachmentFilePath(attachment)).Replace("\\", "/");
+
+        protected override string GetAttachmentLinkTarget(Attachement attachment) => $"<{GetAttachmentMdReference(attachment)}>";
 
         public override NotebookExportResult ExportNotebookInTargetFormat(Notebook notebook, string sectionNameFilter = "", string pageNameFilter = "")
         {
@@ -116,7 +118,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 Log.Information($"- {Localizer.GetString("Page")} {++cmptPage}/{allPages.Count} : {page.Parent.Title} / {page.TitleWithPageLevelTabulation}");
                 var success = ExportPage(page);
 
-                if (!success) result.PagesOnError++;
+                RegisterPageResult(result, page, success);
             }
 
             return result;
